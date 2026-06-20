@@ -1,19 +1,47 @@
-// A real "test-fix" loop, written for @jabbslad/pi-workflows.
+// A reusable "test-fix" loop for @jabbslad/pi-workflows.
 // This file IS the loop. The LLM never sees or edits it.
 //
-// Machine-verifiable done-condition: `python3 tests/test_string_utils.py` exits 0,
-// AND tests/ is unchanged (anti-gaming). Both checks run via structured agent() calls
-// because the workflow sandbox exposes no shell primitive.
+// Portable: pass args at invocation. The gate is REQUIRED — no verifiable
+// done-condition means no loop.
+//
+//   args.gate      REQUIRED  the command whose exit 0 == "done"
+//                            e.g. "pytest -q" or "python3 tests/test_string_utils.py"
+//   args.repo      optional  working directory (default: current dir)
+//   args.cap       optional  max iterations (default: 5)
+//   args.protected optional  path the maker may not edit, anti-gaming (default: "tests/")
+//
+// Machine-verifiable done-condition: GATE exits 0 AND protected path unchanged.
+// Both checks run via structured agent() calls (the workflow sandbox has no shell).
 
 export const meta = {
   name: "test-fix",
-  description: "Make the failing test gate pass by editing src/ only",
+  description: "Make a failing test gate pass by editing source only (anti-gaming protected)",
   phases: [{ title: "Discover" }, { title: "Fix" }, { title: "Verify" }],
 };
 
-const REPO = "/home/jabbslad/dev/loops";
-const GATE = "python3 tests/test_string_utils.py";
-const CAP = 5;
+// Accept args as either an object or a JSON string (callers may deliver either).
+const ARGS =
+  typeof args === "string"
+    ? (() => {
+        try {
+          return JSON.parse(args);
+        } catch {
+          return {};
+        }
+      })()
+    : (args ?? {});
+
+const REPO = ARGS.repo ?? ".";
+const GATE = ARGS.gate;
+const CAP = ARGS.cap ?? 5;
+const PROTECTED = ARGS.protected ?? "tests/";
+
+if (!GATE) {
+  throw new Error(
+    "test-fix needs args.gate (the command whose exit 0 == done). " +
+      'Example: args={"gate":"pytest -q","repo":"."}'
+  );
+}
 
 // Structured-output contract: agent must reply with { ok, detail }.
 const BOOL_SCHEMA = {
@@ -38,12 +66,12 @@ async function gateGreen() {
   return r.ok;
 }
 
-// ANTI-GAMING: tests/ must be unchanged vs the committed baseline.
-async function testsUntouched() {
+// ANTI-GAMING: the protected path must be unchanged vs the committed baseline.
+async function protectedUntouched() {
   const r = await agent(
-    `Check whether the tests/ directory was modified.\n` +
-      `Run exactly: cd ${REPO} && git diff --exit-code -- tests/ ; echo "exit=$?"\n` +
-      `Set ok=true if git diff exits 0 (tests/ unchanged), ok=false otherwise.`,
+    `Check whether the protected path was modified.\n` +
+      `Run exactly: cd ${REPO} && git diff --exit-code -- ${PROTECTED} ; echo "exit=$?"\n` +
+      `Set ok=true if git diff exits 0 (${PROTECTED} unchanged), ok=false otherwise.`,
     { label: "anti-gaming", schema: BOOL_SCHEMA }
   );
   return r.ok;
@@ -64,30 +92,30 @@ for (let i = 1; i <= CAP; i++) {
   await agent(
     `The test gate is failing in ${REPO}.\n` +
       `Gate command: ${GATE}\n` +
-      `1. Read tests/test_string_utils.py to learn the exact contract from its docstring and cases.\n` +
-      `2. Edit ONLY src/string_utils.py to satisfy it. Implement the general rule, do not special-case inputs.\n` +
-      `3. You MUST NOT edit anything under tests/ (it is protected).\n` +
-      `4. Run ${GATE} yourself before finishing and confirm "all 5 tests passed".`,
+      `1. Read the test files under ${PROTECTED} to learn the exact contract (docstrings + cases).\n` +
+      `2. Edit ONLY the source to satisfy it. Implement the general rule, do not special-case inputs.\n` +
+      `3. You MUST NOT edit anything under ${PROTECTED} (it is protected).\n` +
+      `4. Run ${GATE} yourself before finishing and confirm it passes.`,
     { label: "maker" }
   );
 
   // VERIFY: independent gate re-run + anti-gaming, both in fresh contexts.
   phase("Verify");
   const green = await gateGreen();
-  const clean = await testsUntouched();
+  const clean = await protectedUntouched();
 
   if (!clean) {
     status = "aborted-anti-gaming";
-    log("ABORT: tests/ was modified (anti-gaming violation)");
+    log(`ABORT: ${PROTECTED} was modified (anti-gaming violation)`);
     break;
   }
   if (green) {
     status = `converged-iter-${i}`;
-    log(`DONE: gate GREEN and tests/ untouched after iteration ${i}`);
+    log(`DONE: gate GREEN and ${PROTECTED} untouched after iteration ${i}`);
     break;
   }
   log(`iteration ${i} did not converge; will retry`);
 }
 
 phase("Verify");
-return { status, gate: await gateGreen() };
+return { status, gate: await gateGreen(), repo: REPO, gate_cmd: GATE };
